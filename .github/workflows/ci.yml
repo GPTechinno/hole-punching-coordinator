@@ -17,7 +17,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
       - name: The native crates
         run: nix flake check -L
@@ -34,7 +34,20 @@ jobs:
       cancel-in-progress: true
     environment: cloudflare
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: The Cloudflare secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          missing=0
+          for name in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::the secret $name is not set (Settings, Secrets and variables, Actions, or the environment cloudflare)"
+              missing=1
+            fi
+          done
+          exit $missing
       - uses: cachix/install-nix-action@v31
       - name: Deploy to Cloudflare Workers
         run: nix develop -c wrangler deploy

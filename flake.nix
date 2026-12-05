@@ -46,6 +46,9 @@
           inherit (workspace) version;
           src = src final.lib;
           cargoLock.lockFile = ./Cargo.lock;
+          # the TLS of wss:// URLs: rustls over aws-lc, which nixpkgs links from its own package
+          nativeBuildInputs = [ final.pkg-config ];
+          buildInputs = [ final.aws-lc ];
           # the native crates only: the Worker's builds for wasm32 through worker-build
           cargoBuildFlags = [ "--package=hpc" ];
           cargoTestFlags = [

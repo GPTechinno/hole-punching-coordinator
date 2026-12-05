@@ -11,3 +11,11 @@ keywords = ["hole-punching", "nat", "stun", "websocket", "no-std"]
 categories = ["network-programming", "no-std", "embedded"]
 
 [dependencies]
+# Noise (Noise_IK_25519_ChaChaPoly_BLAKE2s)
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+blake2 = { version = "0.11", default-features = false }
+
+[dev-dependencies]
+# a second implementation of Noise to check ours against
+snow = "0.10"

@@ -142,6 +142,8 @@ pub async fn punch(local: SocketAddr, targets: &[(SocketAddr, Duration)]) -> Opt
 
 /// Runs the client until it is linked, or until its timeout.
 pub async fn run(o: &Options) -> Result<Linked, String> {
+    // wss:// URLs' TLS: aws-lc-rs's cryptography (an error only if another is installed already)
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let deadline = Instant::now() + o.timeout;
     let mut request = o
         .url

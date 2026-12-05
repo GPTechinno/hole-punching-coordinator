@@ -13,6 +13,7 @@ extern crate alloc;
 
 pub mod json;
 pub mod msg;
+pub mod noise;
 pub mod stun;
 pub mod ws;
 
