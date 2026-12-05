@@ -2,31 +2,62 @@
 //! (opened, a message, closed, the time passing) and answers what to send, close, keep and log
 //! ([`Out`]). The Cloudflare Worker and the native server run it the same way.
 //!
-//! All its state is in the connections ([`Conn`]): their slots and limits, and their part in
-//! a session being prepared. A runtime that forgets the coordinator between events (a Durable
-//! Object hibernating) keeps each connection's [`Conn`] with it ([`Out::Save`]) and rebuilds the
-//! coordinator from them ([`Coordinator::restore`]).
+//! A connection starts with a Noise handshake (`Noise_IK_25519_ChaChaPoly_BLAKE2s`,
+//! [`hpc_protocol::noise`]): the client's first binary message carries its static key and its
+//! enrollment, the network owner's Ed25519 signature of that key on this network
+//! ([`hpc_protocol::noise::enrollment`]). A client not enrolled, or revoked, is closed before
+//! anything else; one that does not finish its handshake in time too. Then every message is a
+//! binary WebSocket message, a Noise transport message carrying one JSON object. Only the
+//! keepalive (`ping`, answered `pong`) is plain text.
+//!
+//! All the state is in the connections ([`Conn`]): their keys and ciphers, their slots and
+//! limits, their part in a session being prepared. A runtime that forgets the coordinator
+//! between events (a Durable Object hibernating) keeps each connection's state with it
+//! ([`Out::Save`], [`Conn::to_bytes`]) and rebuilds the coordinator from them
+//! ([`Coordinator::restore`]).
 //!
 //! Time is in milliseconds, of any clock that does not go back.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use hpc_protocol::json::Error as JsonError;
-use hpc_protocol::{ClientMsg, FailReason, Role, ServerMsg, SessionId, Slot};
+use hpc_protocol::noise::{self, Cipher, Responder, Transport};
+use hpc_protocol::{
+    ClientMsg, FailReason, KEEPALIVE, KEEPALIVE_ANSWER, Role, ServerMsg, SessionId, Slot,
+};
 use serde::{Deserialize, Serialize};
+
+/// Who may use a network.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    /// The owner's key (Ed25519), which signs its clients' enrollments; `None`: any client key
+    /// is admitted (a network for tests).
+    pub owner: Option<[u8; 32]>,
+    /// Client keys no longer admitted.
+    pub revoked: Vec<[u8; 32]>,
+}
 
 /// The limits and timings of a network.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The STUN servers announced in `welcome`.
     pub stun: Vec<String>,
+    /// The most connections at once, and from one address.
+    pub max_connections: usize,
+    pub max_per_ip: usize,
+    /// How long a connection has to finish its handshake (ms).
+    pub handshake_timeout: u64,
     /// `register`: a burst, then one every interval (ms).
     pub register_burst: u64,
     pub register_every: u64,
     /// `rendezvous`: a burst, then one every interval (ms).
     pub rendezvous_burst: u64,
     pub rendezvous_every: u64,
+    /// `log`: a burst, then one every interval (ms).
+    pub log_burst: u64,
+    pub log_every: u64,
     /// One session for a slot at most every interval (ms): spares its registrant.
     pub slot_every: u64,
     /// How long the sides have to report their endpoints (ms).
@@ -47,10 +78,15 @@ impl Default for Config {
                 .iter()
                 .map(|s| (*s).into())
                 .collect(),
+            max_connections: 4096,
+            max_per_ip: 16,
+            handshake_timeout: 10_000,
             register_burst: 3,
             register_every: 10_000,
             rendezvous_burst: 3,
             rendezvous_every: 20_000,
+            log_burst: 30,
+            log_every: 1_000,
             slot_every: 10_000,
             endpoint_timeout: 5_000,
             lead: 300,
@@ -86,23 +122,7 @@ pub struct Reported {
     pub rtt: u64,
 }
 
-/// A connection's part in a session being prepared.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Part {
-    pub session: u64,
-    pub role: SideRole,
-    /// The other side's connection.
-    pub peer: u64,
-    /// The requester's request id.
-    pub id: Option<u32>,
-    #[serde(with = "slot_hex")]
-    pub slot: Slot,
-    /// When `prepare` was sent.
-    pub prepared: u64,
-    pub reported: Option<Reported>,
-}
-
-/// [`Role`], kept with a connection.
+/// A side's role, kept with a connection.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SideRole {
     Initiator,
@@ -118,37 +138,62 @@ impl From<SideRole> for Role {
     }
 }
 
-mod slot_hex {
-    use hpc_protocol::Slot;
-    use serde::{Deserialize, Deserializer, Serializer};
+/// A connection's part in a session being prepared.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Part {
+    pub session: u64,
+    pub role: SideRole,
+    /// The other side's connection.
+    pub peer: u64,
+    /// The requester's request id.
+    pub id: Option<u32>,
+    pub slot: [u8; 32],
+    /// When `prepare` was sent.
+    pub prepared: u64,
+    pub reported: Option<Reported>,
+}
 
-    pub fn serialize<S: Serializer>(slot: &Slot, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(slot)
+/// A connection's two Noise ciphers.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ciphers {
+    pub send_key: [u8; 32],
+    pub send_nonce: u64,
+    pub recv_key: [u8; 32],
+    pub recv_nonce: u64,
+}
+
+impl Ciphers {
+    fn of(t: &Transport) -> Self {
+        Self {
+            send_key: t.send.key,
+            send_nonce: t.send.nonce,
+            recv_key: t.recv.key,
+            recv_nonce: t.recv.nonce,
+        }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Slot, D::Error> {
-        let text = String::deserialize(d)?;
-        Slot::parse(&text).ok_or_else(|| serde::de::Error::custom("not a slot"))
+    fn send(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let mut c = Cipher {
+            key: self.send_key,
+            nonce: self.send_nonce,
+        };
+        let out = c.encrypt(plaintext)?;
+        self.send_nonce = c.nonce;
+        Some(out)
+    }
+
+    fn recv(&mut self, ciphertext: &[u8]) -> Option<Vec<u8>> {
+        let mut c = Cipher {
+            key: self.recv_key,
+            nonce: self.recv_nonce,
+        };
+        let out = c.decrypt(ciphertext)?;
+        self.recv_nonce = c.nonce;
+        Some(out)
     }
 }
 
-mod slots_hex {
-    use hpc_protocol::Slot;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(slots: &[Slot], s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(slots.iter().map(|slot| slot.to_string()))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Slot>, D::Error> {
-        Vec::<String>::deserialize(d)?
-            .iter()
-            .map(|t| Slot::parse(t).ok_or_else(|| serde::de::Error::custom("not a slot")))
-            .collect()
-    }
-}
-
-/// A connection: who it is, what it registered, its limits, its session.
+/// A connection: who it is, its ciphers, what it registered, its limits, its session.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Conn {
     pub id: u64,
@@ -156,23 +201,41 @@ pub struct Conn {
     pub ip: Option<IpAddr>,
     /// What it says it is (its user agent).
     pub agent: String,
-    #[serde(with = "slots_hex")]
-    pub slots: Vec<Slot>,
+    /// When it opened.
+    pub opened: u64,
+    /// Its static key, once its handshake is done.
+    pub key: Option<[u8; 32]>,
+    pub ciphers: Option<Ciphers>,
+    pub slots: Vec<[u8; 32]>,
     /// When it last registered (orders two connections registering one slot: the newer wins).
     pub registered: u64,
     pub register_limit: Bucket,
     pub rendezvous_limit: Bucket,
-    /// Its slots' last sessions: (slot as hex, when).
-    pub sessions: Vec<(String, u64)>,
+    pub log_limit: Bucket,
+    /// Its slots' last sessions: (the slot's first 8 bytes, when).
+    pub sessions: Vec<(u64, u64)>,
     pub part: Option<Part>,
+}
+
+impl Conn {
+    /// Its state as bytes, to keep with its socket.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).unwrap_or_default()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        postcard::from_bytes(bytes).ok()
+    }
 }
 
 /// What the runtime does for the coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Out {
+    /// Send this binary message on that connection.
+    Send { to: u64, data: Vec<u8> },
     /// Send this text message on that connection.
-    Send { to: u64, text: String },
-    /// Close that connection.
+    SendText { to: u64, text: String },
+    /// Close that connection (it is already forgotten).
     Close { to: u64, code: u16, reason: String },
     /// That connection's [`Conn`] changed: keep it with the connection.
     Save { id: u64 },
@@ -191,6 +254,9 @@ pub struct Stats {
 pub struct Coordinator {
     network: String,
     config: Config,
+    policy: Policy,
+    /// Our static secret.
+    secret: [u8; 32],
     conns: BTreeMap<u64, Conn>,
 }
 
@@ -198,32 +264,60 @@ pub struct Coordinator {
 struct Outs(Vec<Out>);
 
 impl Outs {
-    fn send(&mut self, to: u64, msg: &ServerMsg) {
-        self.0.push(Out::Send {
-            to,
-            text: msg.encode(),
-        });
-    }
-
     fn save(&mut self, id: u64) {
         if !self.0.contains(&Out::Save { id }) {
             self.0.push(Out::Save { id });
         }
     }
+
+    fn log(&mut self, line: String) {
+        self.0.push(Out::Log(line));
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    hpc_protocol::msg::to_hex(bytes)
+}
+
+/// The first 8 bytes of a slot.
+fn prefix(slot: &[u8; 32]) -> u64 {
+    u64::from_be_bytes(slot[..8].try_into().expect("8 bytes"))
+}
+
+/// Whether `signature` is `owner`'s of `client`'s enrollment on `network`.
+pub fn enrolled(owner: &[u8; 32], network: &str, client: &[u8; 32], signature: &[u8]) -> bool {
+    let (Ok(owner), Ok(signature)) = (
+        VerifyingKey::from_bytes(owner),
+        <[u8; 64]>::try_from(signature).map(|s| Signature::from_bytes(&s)),
+    ) else {
+        return false;
+    };
+    owner
+        .verify_strict(&noise::enrollment(network, client), &signature)
+        .is_ok()
 }
 
 impl Coordinator {
-    pub fn new(network: &str, config: Config) -> Self {
+    /// The coordinator of `network`, `secret` its static Noise secret.
+    pub fn new(network: &str, config: Config, policy: Policy, secret: [u8; 32]) -> Self {
         Self {
             network: network.into(),
             config,
+            policy,
+            secret,
             conns: BTreeMap::new(),
         }
     }
 
-    /// The coordinator again from its connections' [`Conn`]s.
-    pub fn restore(network: &str, config: Config, conns: impl IntoIterator<Item = Conn>) -> Self {
-        let mut c = Self::new(network, config);
+    /// The coordinator again from its connections' states.
+    pub fn restore(
+        network: &str,
+        config: Config,
+        policy: Policy,
+        secret: [u8; 32],
+        conns: impl IntoIterator<Item = Conn>,
+    ) -> Self {
+        let mut c = Self::new(network, config, policy, secret);
         for conn in conns {
             c.conns.insert(conn.id, conn);
         }
@@ -232,6 +326,11 @@ impl Coordinator {
 
     pub fn network(&self) -> &str {
         &self.network
+    }
+
+    /// Our static public key, which the clients know beforehand.
+    pub fn public_key(&self) -> [u8; 32] {
+        noise::public_key(&self.secret)
     }
 
     pub fn conn(&self, id: u64) -> Option<&Conn> {
@@ -249,48 +348,72 @@ impl Coordinator {
     fn who(&self, id: u64) -> String {
         match self.conns.get(&id) {
             Some(c) => format!(
-                "{} {} {}",
+                "{:016x} {} {}{}",
                 id,
                 c.ip.map_or("?".into(), |ip| ip.to_string()),
-                if c.agent.is_empty() { "-" } else { &c.agent }
+                if c.agent.is_empty() { "-" } else { &c.agent },
+                c.key
+                    .map_or(String::new(), |k| format!(" key {}", hex(&k[..4])))
             ),
-            None => format!("{id}"),
+            None => format!("{id:016x}"),
         }
     }
 
-    /// A connection opened, from `ip`, saying it is `agent`.
+    /// Sends `msg` to `to`, sealed with its cipher.
+    fn send(&mut self, out: &mut Outs, to: u64, msg: &ServerMsg) {
+        let Some(ciphers) = self.conns.get_mut(&to).and_then(|c| c.ciphers.as_mut()) else {
+            return;
+        };
+        if let Some(data) = ciphers.send(msg.encode().as_bytes()) {
+            out.0.push(Out::Send { to, data });
+            out.save(to);
+        }
+    }
+
+    /// A connection opened, from `ip`, saying it is `agent`: refused when the network or its
+    /// address has too many already.
     pub fn open(&mut self, id: u64, ip: Option<IpAddr>, agent: &str, now: u64) -> Vec<Out> {
         let mut out = Outs(Vec::new());
-        let agent: String = agent.chars().take(64).collect();
+        let from_ip = self.conns.values().filter(|c| c.ip == ip).count();
+        if self.conns.len() >= self.config.max_connections
+            || (ip.is_some() && from_ip >= self.config.max_per_ip)
+        {
+            out.0.push(Out::Close {
+                to: id,
+                code: 1013,
+                reason: "too many connections".into(),
+            });
+            out.log(format!(
+                "{id:016x} {}: refused, too many connections",
+                ip.map_or("?".into(), |ip| ip.to_string())
+            ));
+            return out.0;
+        }
+        let agent: String = agent.chars().filter(|c| !c.is_control()).take(64).collect();
         self.conns.insert(
             id,
             Conn {
                 id,
                 ip,
                 agent,
+                opened: now,
+                key: None,
+                ciphers: None,
                 slots: Vec::new(),
                 registered: now,
                 register_limit: Bucket::default(),
                 rendezvous_limit: Bucket::default(),
+                log_limit: Bucket::default(),
                 sessions: Vec::new(),
                 part: None,
             },
         );
-        out.send(
-            id,
-            &ServerMsg::Welcome {
-                network: self.network.clone(),
-                ip,
-                stun: self.config.stun.clone(),
-            },
-        );
         out.save(id);
-        out.0.push(Out::Log(format!("{}: connected", self.who(id))));
         out.0
     }
 
-    /// The connection that registered `slot` last, if any.
-    fn registrant(&self, slot: &Slot) -> Option<u64> {
+    /// The registrant of `slot`: the connection that registered it last.
+    fn registrant(&self, slot: &[u8; 32]) -> Option<u64> {
         self.conns
             .values()
             .filter(|c| c.slots.contains(slot))
@@ -298,16 +421,92 @@ impl Coordinator {
             .map(|c| c.id)
     }
 
-    /// A text message on connection `id`; `random` names a session it may start.
-    pub fn message(&mut self, id: u64, text: &str, now: u64, random: u64) -> Vec<Out> {
+    /// A text message on connection `id`: the keepalive only.
+    pub fn text(&mut self, id: u64, text: &str, now: u64) -> Vec<Out> {
         let mut out = Outs(Vec::new());
         if !self.conns.contains_key(&id) {
             return out.0;
         }
-        if text.len() > self.config.max_message {
-            self.refuse(&mut out, id, "message too large");
+        if text == KEEPALIVE {
+            out.0.push(Out::SendText {
+                to: id,
+                text: KEEPALIVE_ANSWER.into(),
+            });
+        } else {
+            self.refuse(&mut out, id, "a text message other than the keepalive", now);
+        }
+        out.0
+    }
+
+    /// A binary message on connection `id`: its handshake, or a sealed message. `random` is
+    /// fresh randomness, for an ephemeral key or a session.
+    pub fn binary(&mut self, id: u64, data: &[u8], now: u64, random: [u8; 32]) -> Vec<Out> {
+        let mut out = Outs(Vec::new());
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return out.0;
+        };
+        if data.len() > self.config.max_message + noise::TAG {
+            self.refuse(&mut out, id, "message too large", now);
             return out.0;
         }
+        let Some(ciphers) = conn.ciphers.as_mut() else {
+            self.handshake(&mut out, id, data, now, random);
+            return out.0;
+        };
+        let Some(plaintext) = ciphers.recv(data) else {
+            self.refuse(&mut out, id, "a message that does not open", now);
+            return out.0;
+        };
+        out.save(id);
+        let Ok(text) = String::from_utf8(plaintext) else {
+            self.refuse(&mut out, id, "not UTF-8", now);
+            return out.0;
+        };
+        let session = u64::from_le_bytes(random[..8].try_into().expect("8 bytes"));
+        self.message(&mut out, id, &text, now, session);
+        out.0
+    }
+
+    fn handshake(&mut self, out: &mut Outs, id: u64, data: &[u8], now: u64, random: [u8; 32]) {
+        let prologue = noise::prologue(&self.network);
+        let Some(responder) = Responder::read(&self.secret, random, &prologue, data) else {
+            self.refuse(out, id, "not a handshake", now);
+            return;
+        };
+        let key = responder.rs;
+        if self.policy.revoked.contains(&key) {
+            self.refuse(out, id, "a revoked key", now);
+            return;
+        }
+        if let Some(owner) = &self.policy.owner
+            && !enrolled(owner, &self.network, &key, &responder.payload)
+        {
+            self.refuse(out, id, "a key not enrolled", now);
+            return;
+        }
+        let conn = self.conns.get(&id).expect("an open connection");
+        let welcome = ServerMsg::Welcome {
+            network: self.network.clone(),
+            ip: conn.ip,
+            stun: self.config.stun.clone(),
+        };
+        let Some((transport, answer)) = responder.accept(welcome.encode().as_bytes()) else {
+            self.refuse(out, id, "no answer", now);
+            return;
+        };
+        let conn = self.conns.get_mut(&id).expect("an open connection");
+        conn.key = Some(key);
+        conn.ciphers = Some(Ciphers::of(&transport));
+        out.0.push(Out::Send {
+            to: id,
+            data: answer,
+        });
+        out.save(id);
+        out.log(format!("{}: connected", self.who(id)));
+    }
+
+    /// A JSON message on connection `id`, its handshake done.
+    fn message(&mut self, out: &mut Outs, id: u64, text: &str, now: u64, session: u64) {
         let msg = match ClientMsg::decode(text) {
             Ok(msg) => msg,
             Err(e) => {
@@ -316,72 +515,93 @@ impl Coordinator {
                     JsonError::Field(f) => format!("bad field `{f}`"),
                     JsonError::Type => "unknown type".into(),
                 };
-                self.refuse(&mut out, id, &why);
-                return out.0;
+                self.refuse(out, id, &why, now);
+                return;
             }
         };
         match msg {
-            ClientMsg::Register { slots } => self.register(&mut out, id, slots, now),
+            ClientMsg::Register { slots } => self.register(out, id, slots, now),
             ClientMsg::Rendezvous { id: request, slot } => {
-                self.rendezvous(&mut out, id, request, slot, now, random)
+                self.rendezvous(out, id, request, slot, now, session)
             }
             ClientMsg::Endpoint {
                 session,
                 public,
                 local,
                 took,
-            } => self.endpoint(&mut out, id, session, public, local, took, now),
-            ClientMsg::Result { session, linked } => out.0.push(Out::Log(format!(
+            } => self.endpoint(out, id, session, public, local, took, now),
+            ClientMsg::Result { session, linked } => out.log(format!(
                 "{}: session {session} {}",
                 self.who(id),
                 if linked { "linked" } else { "not linked" }
-            ))),
+            )),
             ClientMsg::Log { text } => {
-                let who = self.who(id);
-                for line in text.lines().filter(|l| !l.is_empty()) {
-                    out.0.push(Out::Log(format!("{who}: | {line}")));
+                let (burst, every) = (self.config.log_burst, self.config.log_every);
+                let conn = self.conns.get_mut(&id).expect("an open connection");
+                let allowed = conn.log_limit.take(now, burst, every);
+                out.save(id);
+                if allowed {
+                    let who = self.who(id);
+                    for line in text.lines().filter(|l| !l.is_empty()) {
+                        let line: String = line.chars().filter(|c| !c.is_control()).collect();
+                        out.log(format!("{who}: | {line}"));
+                    }
                 }
             }
         }
-        out.0
     }
 
-    fn refuse(&mut self, out: &mut Outs, id: u64, why: &str) {
-        out.send(id, &ServerMsg::Error { reason: why.into() });
+    /// Closes connection `id` for `why`.
+    fn refuse(&mut self, out: &mut Outs, id: u64, why: &str, now: u64) {
+        if self.conns.get(&id).is_some_and(|c| c.ciphers.is_some()) {
+            self.send(out, id, &ServerMsg::Error { reason: why.into() });
+        }
+        out.log(format!("{}: refused, {why}", self.who(id)));
         out.0.push(Out::Close {
             to: id,
             code: 1008,
             reason: why.into(),
         });
-        out.0
-            .push(Out::Log(format!("{}: refused, {why}", self.who(id))));
-        for o in self.closed(id, 0) {
-            out.0.push(o);
-        }
+        let closed = self.closed(id, now);
+        out.0.extend(closed);
     }
 
-    fn register(&mut self, out: &mut Outs, id: u64, mut slots: Vec<Slot>, now: u64) {
+    fn fail(
+        &mut self,
+        out: &mut Outs,
+        to: u64,
+        id: Option<u32>,
+        session: Option<SessionId>,
+        reason: FailReason,
+    ) {
+        self.send(
+            out,
+            to,
+            &ServerMsg::Fail {
+                id,
+                session,
+                reason,
+            },
+        );
+    }
+
+    fn register(&mut self, out: &mut Outs, id: u64, slots: Vec<Slot>, now: u64) {
         let (burst, every) = (self.config.register_burst, self.config.register_every);
         let conn = self.conns.get_mut(&id).expect("an open connection");
-        if !conn.register_limit.take(now, burst, every) {
-            out.send(
-                id,
-                &ServerMsg::Fail {
-                    id: None,
-                    session: None,
-                    reason: FailReason::RateLimited,
-                },
-            );
+        let allowed = conn.register_limit.take(now, burst, every);
+        out.save(id);
+        if !allowed {
+            self.fail(out, id, None, None, FailReason::RateLimited);
             return;
         }
+        let mut slots: Vec<[u8; 32]> = slots.into_iter().map(|s| s.0).collect();
         slots.sort();
         slots.dedup();
+        let n = slots.len();
         conn.slots = slots;
         conn.registered = now;
-        let n = conn.slots.len();
-        out.send(id, &ServerMsg::Registered { slots: n as u32 });
-        out.save(id);
-        out.0.push(Out::Log(format!("{}: {n} slots", self.who(id))));
+        self.send(out, id, &ServerMsg::Registered { slots: n as u32 });
+        out.log(format!("{}: {n} slots", self.who(id)));
     }
 
     fn rendezvous(
@@ -391,53 +611,44 @@ impl Coordinator {
         request: u32,
         slot: Slot,
         now: u64,
-        random: u64,
+        session: u64,
     ) {
-        let fail = |out: &mut Outs, reason| {
-            out.send(
-                id,
-                &ServerMsg::Fail {
-                    id: Some(request),
-                    session: None,
-                    reason,
-                },
-            )
+        let fail = |c: &mut Coordinator, out: &mut Outs, reason| {
+            c.fail(out, id, Some(request), None, reason)
         };
         let (burst, every) = (self.config.rendezvous_burst, self.config.rendezvous_every);
         let conn = self.conns.get_mut(&id).expect("an open connection");
         let allowed = conn.rendezvous_limit.take(now, burst, every);
         out.save(id);
         if !allowed {
-            return fail(out, FailReason::RateLimited);
+            return fail(self, out, FailReason::RateLimited);
         }
         if conn.part.is_some() {
-            return fail(out, FailReason::Busy);
+            return fail(self, out, FailReason::Busy);
         }
-        let Some(registrant) = self.registrant(&slot) else {
-            return fail(out, FailReason::UnknownSlot);
+        let Some(registrant) = self.registrant(&slot.0) else {
+            return fail(self, out, FailReason::UnknownSlot);
         };
         if registrant == id {
-            return fail(out, FailReason::OwnSlot);
+            return fail(self, out, FailReason::OwnSlot);
         }
         let slot_every = self.config.slot_every;
-        let hex = slot.to_string();
         let r = self.conns.get_mut(&registrant).expect("a registrant");
         if r.part.is_some() {
-            return fail(out, FailReason::Busy);
+            return fail(self, out, FailReason::Busy);
         }
         r.sessions
             .retain(|(_, at)| now.saturating_sub(*at) < slot_every);
-        if r.sessions.iter().any(|(s, _)| *s == hex) {
-            return fail(out, FailReason::RateLimited);
+        if r.sessions.iter().any(|(p, _)| *p == prefix(&slot.0)) {
+            return fail(self, out, FailReason::RateLimited);
         }
-        r.sessions.push((hex, now));
-        let session = random;
+        r.sessions.push((prefix(&slot.0), now));
         r.part = Some(Part {
             session,
             role: SideRole::Responder,
             peer: id,
             id: None,
-            slot,
+            slot: slot.0,
             prepared: now,
             reported: None,
         });
@@ -446,12 +657,13 @@ impl Coordinator {
             role: SideRole::Initiator,
             peer: registrant,
             id: Some(request),
-            slot,
+            slot: slot.0,
             prepared: now,
             reported: None,
         });
         let sid = SessionId(session);
-        out.send(
+        self.send(
+            out,
             id,
             &ServerMsg::Prepare {
                 session: sid,
@@ -460,7 +672,8 @@ impl Coordinator {
                 slot,
             },
         );
-        out.send(
+        self.send(
+            out,
             registrant,
             &ServerMsg::Prepare {
                 session: sid,
@@ -469,13 +682,12 @@ impl Coordinator {
                 slot,
             },
         );
-        out.save(id);
         out.save(registrant);
-        out.0.push(Out::Log(format!(
+        out.log(format!(
             "session {sid}: {} asks for {slot:?} of {}",
             self.who(id),
             self.who(registrant)
-        )));
+        ));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -527,20 +739,12 @@ impl Coordinator {
         let (pb, rb, public_b) = side(self, b);
         let sid = SessionId(pa.session);
         let (Some(public_a), Some(public_b)) = (public_a, public_b) else {
-            for (id, _) in [(a, b), (b, a)] {
-                out.send(
-                    id,
-                    &ServerMsg::Fail {
-                        id: self.conns[&id].part.as_ref().and_then(|p| p.id),
-                        session: Some(sid),
-                        reason: FailReason::NoEndpoint,
-                    },
-                );
+            for (id, part) in [(a, &pa), (b, &pb)] {
+                self.fail(out, id, part.id, Some(sid), FailReason::NoEndpoint);
             }
             self.end(out, a);
             self.end(out, b);
-            out.0
-                .push(Out::Log(format!("session {sid}: an endpoint is unknown")));
+            out.log(format!("session {sid}: an endpoint is unknown"));
             return;
         };
         // both behind one public address: each tries the other's own address first
@@ -552,27 +756,25 @@ impl Coordinator {
             (a, &pa, public_b, rb.local, da),
             (b, &pb, public_a, ra.local, db),
         ] {
-            out.send(
-                id,
-                &ServerMsg::Punch {
-                    session: sid,
-                    role: part.role.into(),
-                    peer,
-                    peer_local: peer_local.filter(|_| same),
-                    delay: (start - d) as u32,
-                    window: self.config.window,
-                    local_phase: if same { self.config.local_phase } else { 0 },
-                },
-            );
+            let msg = ServerMsg::Punch {
+                session: sid,
+                role: part.role.into(),
+                peer,
+                peer_local: peer_local.filter(|_| same),
+                delay: (start - d) as u32,
+                window: self.config.window,
+                local_phase: if same { self.config.local_phase } else { 0 },
+            };
+            self.send(out, id, &msg);
         }
-        out.0.push(Out::Log(format!(
+        out.log(format!(
             "session {sid}: punch {} ({} ms) <-> {} ({} ms){}",
             public_a,
             ra.rtt,
             public_b,
             rb.rtt,
             if same { ", behind one address" } else { "" }
-        )));
+        ));
         self.end(out, a);
         self.end(out, b);
     }
@@ -587,6 +789,7 @@ impl Coordinator {
     /// Connection `id` closed (or broke).
     pub fn closed(&mut self, id: u64, _now: u64) -> Vec<Out> {
         let mut out = Outs(Vec::new());
+        let who = self.who(id);
         let Some(conn) = self.conns.remove(&id) else {
             return out.0;
         };
@@ -597,36 +800,50 @@ impl Coordinator {
                 .as_ref()
                 .is_some_and(|p| p.session == part.session)
         {
-            out.send(
+            let request = peer.part.as_ref().and_then(|p| p.id);
+            self.fail(
+                &mut out,
                 part.peer,
-                &ServerMsg::Fail {
-                    id: peer.part.as_ref().and_then(|p| p.id),
-                    session: Some(SessionId(part.session)),
-                    reason: FailReason::PeerGone,
-                },
+                request,
+                Some(SessionId(part.session)),
+                FailReason::PeerGone,
             );
             self.end(&mut out, part.peer);
         }
-        out.0.push(Out::Log(format!(
-            "{} {}: closed",
-            id,
-            conn.ip.map_or("?".into(), |ip| ip.to_string())
-        )));
+        if conn.key.is_some() {
+            out.log(format!("{who}: closed"));
+        }
         out.0
     }
 
     /// When [`Coordinator::tick`] has something to do next.
     pub fn deadline(&self) -> Option<u64> {
-        self.conns
+        let handshakes = self
+            .conns
+            .values()
+            .filter(|c| c.ciphers.is_none())
+            .map(|c| c.opened + self.config.handshake_timeout);
+        let sessions = self
+            .conns
             .values()
             .filter_map(|c| c.part.as_ref())
-            .map(|p| p.prepared + self.config.endpoint_timeout)
-            .min()
+            .map(|p| p.prepared + self.config.endpoint_timeout);
+        handshakes.chain(sessions).min()
     }
 
-    /// Time passed: the sessions whose endpoints did not all come in time fail.
+    /// Time passed: the handshakes not done in time are closed, and the sessions whose
+    /// endpoints did not all come in time fail.
     pub fn tick(&mut self, now: u64) -> Vec<Out> {
         let mut out = Outs(Vec::new());
+        let slow: Vec<u64> = self
+            .conns
+            .values()
+            .filter(|c| c.ciphers.is_none() && now >= c.opened + self.config.handshake_timeout)
+            .map(|c| c.id)
+            .collect();
+        for id in slow {
+            self.refuse(&mut out, id, "no handshake in time", now);
+        }
         let late: Vec<(u64, u64)> = self
             .conns
             .values()
@@ -641,21 +858,20 @@ impl Coordinator {
             if part.session != session {
                 continue;
             }
-            out.send(
+            self.fail(
+                &mut out,
                 id,
-                &ServerMsg::Fail {
-                    id: part.id,
-                    session: Some(SessionId(session)),
-                    reason: FailReason::NoEndpoint,
-                },
+                part.id,
+                Some(SessionId(session)),
+                FailReason::NoEndpoint,
             );
             self.end(&mut out, id);
             if part.reported.is_none() {
-                out.0.push(Out::Log(format!(
+                out.log(format!(
                     "session {}: {} reported no endpoint",
                     SessionId(session),
                     self.who(id)
-                )));
+                ));
             }
         }
         out.0
@@ -663,299 +879,4 @@ impl Coordinator {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const A: u64 = 1;
-    const B: u64 = 2;
-
-    fn sent(outs: &[Out], to: u64) -> Vec<ServerMsg> {
-        outs.iter()
-            .filter_map(|o| match o {
-                Out::Send { to: t, text } if *t == to => Some(ServerMsg::decode(text).unwrap()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn slot(n: u8) -> Slot {
-        Slot([n; 32])
-    }
-
-    /// A registers slot 9, B asks for it.
-    fn prepared() -> (Coordinator, SessionId) {
-        let mut c = Coordinator::new("test", Config::default());
-        c.open(A, Some("198.51.100.1".parse().unwrap()), "a", 0);
-        c.open(B, Some("203.0.113.2".parse().unwrap()), "b", 0);
-        let reg = ClientMsg::Register {
-            slots: vec![slot(9)],
-        }
-        .encode();
-        assert_eq!(
-            sent(&c.message(A, &reg, 10, 0), A),
-            [ServerMsg::Registered { slots: 1 }]
-        );
-        let ask = ClientMsg::Rendezvous {
-            id: 5,
-            slot: slot(9),
-        }
-        .encode();
-        let outs = c.message(B, &ask, 20, 0xABCD);
-        let sid = SessionId(0xABCD);
-        assert_eq!(
-            sent(&outs, B),
-            [ServerMsg::Prepare {
-                session: sid,
-                role: Role::Initiator,
-                id: Some(5),
-                slot: slot(9)
-            }]
-        );
-        assert_eq!(
-            sent(&outs, A),
-            [ServerMsg::Prepare {
-                session: sid,
-                role: Role::Responder,
-                id: None,
-                slot: slot(9)
-            }]
-        );
-        (c, sid)
-    }
-
-    #[test]
-    fn both_sides_punch_at_the_same_moment() {
-        let (mut c, sid) = prepared();
-        let ea = ClientMsg::Endpoint {
-            session: sid,
-            public: Some("198.51.100.1:40001".parse().unwrap()),
-            local: Some("192.168.1.10:40001".parse().unwrap()),
-            took: 50,
-        };
-        // A answers 150 ms after prepare, having spent 50: 100 ms of round trip
-        assert!(sent(&c.message(A, &ea.encode(), 170, 0), A).is_empty());
-        let eb = ClientMsg::Endpoint {
-            session: sid,
-            public: Some("203.0.113.2:51000".parse().unwrap()),
-            local: Some("10.0.0.5:6000".parse().unwrap()),
-            took: 80,
-        };
-        // B: 300 ms of round trip
-        let outs = c.message(B, &eb.encode(), 400, 0);
-        let (
-            ServerMsg::Punch {
-                peer: pa,
-                delay: da,
-                peer_local: la,
-                ..
-            },
-            ServerMsg::Punch {
-                peer: pb,
-                delay: db,
-                role,
-                ..
-            },
-        ) = (&sent(&outs, A)[0], &sent(&outs, B)[0])
-        else {
-            panic!("no punch");
-        };
-        assert_eq!(*pa, "203.0.113.2:51000".parse().unwrap());
-        assert_eq!(*pb, "198.51.100.1:40001".parse().unwrap());
-        assert_eq!(*la, None, "two public addresses");
-        assert_eq!(*role, Role::Initiator);
-        // the later side's one way (150 ms) plus the lead: A waits 400 - 50, B 400 - 150
-        assert_eq!((*da, *db), (400, 300));
-        assert_eq!(c.stats().sessions, 0);
-    }
-
-    #[test]
-    fn behind_one_address_each_gets_the_others_own() {
-        let mut c = Coordinator::new("test", Config::default());
-        c.open(A, Some("198.51.100.1".parse().unwrap()), "a", 0);
-        c.open(B, Some("198.51.100.1".parse().unwrap()), "b", 0);
-        c.message(
-            A,
-            &ClientMsg::Register {
-                slots: vec![slot(1)],
-            }
-            .encode(),
-            0,
-            0,
-        );
-        c.message(
-            B,
-            &ClientMsg::Rendezvous {
-                id: 1,
-                slot: slot(1),
-            }
-            .encode(),
-            0,
-            7,
-        );
-        // no STUN: the seen address with the local port
-        let e = |local: &str| ClientMsg::Endpoint {
-            session: SessionId(7),
-            public: None,
-            local: Some(local.parse().unwrap()),
-            took: 0,
-        };
-        c.message(A, &e("192.168.1.10:4000").encode(), 0, 0);
-        let outs = c.message(B, &e("192.168.1.20:5000").encode(), 0, 0);
-        let ServerMsg::Punch {
-            peer,
-            peer_local,
-            local_phase,
-            ..
-        } = &sent(&outs, A)[0]
-        else {
-            panic!("no punch");
-        };
-        assert_eq!(*peer, "198.51.100.1:5000".parse().unwrap());
-        assert_eq!(*peer_local, Some("192.168.1.20:5000".parse().unwrap()));
-        assert_eq!(*local_phase, 3_000);
-    }
-
-    #[test]
-    fn requests_fail_for_what_cannot_be_paired() {
-        let (mut c, sid) = prepared();
-        let ask = |id, s| ClientMsg::Rendezvous { id, slot: slot(s) }.encode();
-        // B is in a session already
-        assert_eq!(
-            sent(&c.message(B, &ask(6, 9), 30, 1), B),
-            [ServerMsg::Fail {
-                id: Some(6),
-                session: None,
-                reason: FailReason::Busy
-            }]
-        );
-        // the session times out without endpoints
-        assert_eq!(c.deadline(), Some(5_020));
-        let outs = c.tick(5_020);
-        assert!(matches!(
-            sent(&outs, A)[0],
-            ServerMsg::Fail {
-                reason: FailReason::NoEndpoint,
-                ..
-            }
-        ));
-        assert_eq!(
-            sent(&outs, B),
-            [ServerMsg::Fail {
-                id: Some(5),
-                session: Some(sid),
-                reason: FailReason::NoEndpoint
-            }]
-        );
-        // the slot had a session less than 10 s ago
-        assert_eq!(
-            sent(&c.message(B, &ask(7, 9), 6_000, 2), B)[0],
-            ServerMsg::Fail {
-                id: Some(7),
-                session: None,
-                reason: FailReason::RateLimited
-            }
-        );
-        // B's bucket: three requests, the fourth within 20 s refused
-        let outs = c.message(B, &ask(8, 4), 6_000, 3);
-        assert_eq!(
-            sent(&outs, B)[0],
-            ServerMsg::Fail {
-                id: Some(8),
-                session: None,
-                reason: FailReason::RateLimited
-            }
-        );
-        assert_eq!(
-            sent(&c.message(B, &ask(9, 4), 30_000, 3), B)[0],
-            ServerMsg::Fail {
-                id: Some(9),
-                session: None,
-                reason: FailReason::UnknownSlot
-            }
-        );
-        assert_eq!(
-            sent(&c.message(A, &ask(1, 9), 30_000, 3), A)[0],
-            ServerMsg::Fail {
-                id: Some(1),
-                session: None,
-                reason: FailReason::OwnSlot
-            }
-        );
-    }
-
-    #[test]
-    fn a_side_going_away_ends_the_session() {
-        let (mut c, sid) = prepared();
-        let outs = c.closed(A, 30);
-        assert_eq!(
-            sent(&outs, B),
-            [ServerMsg::Fail {
-                id: Some(5),
-                session: Some(sid),
-                reason: FailReason::PeerGone
-            }]
-        );
-        assert_eq!(
-            c.stats(),
-            Stats {
-                connections: 1,
-                slots: 0,
-                sessions: 0
-            }
-        );
-    }
-
-    #[test]
-    fn the_state_survives_through_the_connections() {
-        let (c, sid) = prepared();
-        // what a hibernating runtime keeps: each connection's Conn, as JSON
-        let kept: Vec<String> = [A, B]
-            .iter()
-            .map(|id| serde_json::to_string(c.conn(*id).unwrap()).unwrap())
-            .collect();
-        let mut c = Coordinator::restore(
-            "test",
-            Config::default(),
-            kept.iter().map(|j| serde_json::from_str(j).unwrap()),
-        );
-        let e = ClientMsg::Endpoint {
-            session: sid,
-            public: Some("198.51.100.1:1".parse().unwrap()),
-            local: None,
-            took: 0,
-        };
-        c.message(A, &e.encode(), 30, 0);
-        let e = ClientMsg::Endpoint {
-            session: sid,
-            public: Some("203.0.113.2:2".parse().unwrap()),
-            local: None,
-            took: 0,
-        };
-        assert!(matches!(
-            sent(&c.message(B, &e.encode(), 40, 0), A)[0],
-            ServerMsg::Punch { .. }
-        ));
-    }
-
-    #[test]
-    fn a_bad_message_closes_the_connection() {
-        let mut c = Coordinator::new("test", Config::default());
-        c.open(A, None, "", 0);
-        let outs = c.message(A, "{\"type\":\"register\",\"slots\":[\"zz\"]}", 0, 0);
-        assert!(outs.contains(&Out::Close {
-            to: A,
-            code: 1008,
-            reason: "bad field `slots`".into()
-        }));
-        assert!(c.conn(A).is_none());
-    }
-
-    #[test]
-    fn the_bucket_takes_a_burst_then_one_an_interval() {
-        let mut b = Bucket::default();
-        assert!((0..3).all(|_| b.take(100, 3, 20)));
-        assert!(!b.take(100, 3, 20));
-        assert!(b.take(120, 3, 20));
-        assert!(!b.take(121, 3, 20));
-    }
-}
+mod tests;

@@ -27,12 +27,50 @@ without credentials: `turn.cloudflare.com:3478`, and `:80` for networks that let
 out. A client that cannot reach a STUN server reports no public endpoint; the coordinator then
 assumes its NAT keeps its local port.
 
+## Security
+
+Every client authenticates to the coordinator, and the coordinator to every client, before
+anything else, with Noise (`Noise_IK_25519_ChaChaPoly_BLAKE2s`):
+
+- **The coordinator's key.** The coordinator has a static X25519 key on each network,
+  `GET /v1/<network>/key` gives its public half, and a network's clients are configured with it:
+  they talk to that coordinator and no other, through TLS or not.
+- **The clients' keys and their enrollment.** Each client has its own static X25519 key, and
+  each network an *owner*, an Ed25519 key named in the coordinator's configuration
+  (`NETWORKS`). The owner enrolls a client by signing its key for that network
+  (`hpc enroll`), offline: the signature is the client's credential, sent in the handshake's
+  first message, and the coordinator closes a connection whose key the owner did not sign, or
+  revoked (`revoked`), before it answers anything. Its private half never leaves the owner.
+- **Every message sealed.** After the handshake, each message either way is a binary
+  WebSocket message sealed with the connection's keys (ChaCha20-Poly1305); one that does not
+  open, replayed or altered, closes the connection.
+- **Limits before the coordinator.** The Worker serves only the networks configured, refuses
+  browsers (any `Origin` header), and limits each address to 20 WebSocket upgrades a minute
+  (the `UPGRADES` rate limit); a network takes 16 connections from one address at most, and
+  closes one that has not finished its handshake within 10 s.
+- **What the coordinator cannot do.** It sees who meets whom, and their addresses, but not
+  what they then say: the link is theirs, and a network's peers authenticate each other on it
+  their own way (ECSN with BIP324 and its partners' keys). A client enrolled on a network can
+  ask for any slot it knows, so slots are secrets the peers share (ECSN derives them from its
+  partners' keys).
+
+The coordinator's static keys come from one master secret, the Worker's secret `NOISE_SECRET`
+(64 hex digits: `wrangler secret put NOISE_SECRET`), each network's from it
+(`hpc network-key`); without it, each network's object draws its own key once and keeps it in
+its storage, where nobody reads it. Setting, changing or removing `NOISE_SECRET` changes the
+keys the clients trust.
+
 ## The protocol
 
 A client opens a WebSocket on `/v1/<network>` (`<network>`: 1 to 32 lowercase letters, digits,
-`-` or `_`). Each message is one JSON object in a text message, its kind in `type`. The text
-message `ping` is answered `pong`, to keep the connection (and its NAT mapping) alive; Cloudflare
-closes a WebSocket idle for 100 s.
+`-` or `_`) and sends Noise's first handshake message as a binary message: its ephemeral key,
+its static key, and its enrollment (the owner's 64-byte signature) as payload. The prologue is
+`hpc/1\0` and the network's tag; what the owner signs is `hpc/enroll/1\0`, the tag, a zero
+byte and the client's static public key. The coordinator answers the second handshake message,
+its payload the `welcome`. Every later message, either way, is a binary message sealed by the
+transport keys, carrying one JSON object whose kind is in `type`. Only the text message `ping`
+is plain, answered `pong` (even while the coordinator sleeps), to keep the connection (and its
+NAT mapping) alive; Cloudflare closes a WebSocket idle for 100 s.
 
 | `type` | from | fields |
 |---|---|---|
@@ -66,20 +104,34 @@ The flow:
 6. Each side sends `result`.
 
 Limits, per connection: 3 `register` then one every 10 s; 3 `rendezvous` then one every 20 s;
-one session at a time; a slot is in a session at most once every 10 s; messages up to 4 KiB.
-Over a limit the answer is `fail` `rate-limited`; a malformed message gets `error` and the
-connection closes.
+30 `log` then one a second (the others dropped); one session at a time; a slot is in a session
+at most once every 10 s; messages up to 4 KiB. Over a limit the answer is `fail`
+`rate-limited`; a malformed message gets `error` and the connection closes.
 
 `GET /v1/<network>/stats` counts a network's connections, slots and sessions being prepared.
+
+## A network's keys
+
+```sh
+hpc ownergen ~/.config/hpc/<network>.owner   # the owner's key: its public half into NETWORKS
+hpc keygen client.key                        # a client's key (a board derives its own)
+hpc enroll --owner ~/.config/hpc/<network>.owner --network <network> <client public key>
+curl https://<worker>/v1/<network>/key       # the coordinator's key, which clients trust
+```
+
+The client is then configured with its key, the enrollment (128 hex digits) and the
+coordinator's key. To refuse a client, its key goes into its network's `revoked`. A network is
+added to `wrangler.toml`'s `[vars.NETWORKS.<network>]` with its owner's key; one without an
+`owner` would admit any client (for tests only).
 
 ## The crates
 
 | crate | what |
 |---|---|
-| `hpc-protocol` | the messages, their JSON, a STUN binding over TCP, a WebSocket client's handshake and framing; `no_std` with `alloc`, for boards too |
-| `hpc-core` | the coordinator of a network apart from any runtime: events in, what to send, close, keep and log out; all its state in its connections, so a hibernating runtime rebuilds it |
-| `hpc-worker` | the Cloudflare Worker: a Durable Object per network, its WebSockets hibernating with their connection's state attached, the keepalive answered without waking it, the sessions' timeouts its alarm |
-| `hpc` | natively: `hpc serve` (the coordinator, for tests or a server of one's own), `hpc stun` (a STUN server over TCP), `hpc punch` (a client that punches through to a peer and exchanges a line with it) |
+| `hpc-protocol` | the messages, their JSON, Noise IK, a STUN binding over TCP, a WebSocket client's handshake and framing; `no_std` with `alloc`, for boards too |
+| `hpc-core` | the coordinator of a network apart from any runtime, the handshake and admission of its clients included: events in, what to send, close, keep and log out; all its state in its connections, so a hibernating runtime rebuilds it |
+| `hpc-worker` | the Cloudflare Worker: a Durable Object per network, its WebSockets hibernating with their connection's state attached, the keepalive answered without waking it, the handshakes' and sessions' timeouts its alarm, the networks, keys and limits before it |
+| `hpc` | natively: `hpc serve` (the coordinator, for tests or a server of one's own), `hpc keygen`, `hpc ownergen`, `hpc enroll`, `hpc network-key` (the keys), `hpc stun` (a STUN server over TCP), `hpc punch` (a client that punches through to a peer and exchanges a line with it) |
 
 ## Building and running
 
@@ -92,12 +144,17 @@ nix flake check                          # the native crates, built and tested
 nix build                                # result/bin/hpc
 wrangler dev                             # the Worker on http://localhost:8787
 hpc stun --listen 127.0.0.1:3479 &
-hpc punch --url ws://127.0.0.1:8787/v1/test --register $(printf 'ab%.0s' $(seq 32)) --stun 127.0.0.1:3479 &
-hpc punch --url ws://127.0.0.1:8787/v1/test --rendezvous $(printf 'ab%.0s' $(seq 32)) --stun 127.0.0.1:3479
+K=$(curl -s http://localhost:8787/v1/test/key)
+A=$(hpc keygen a.key); B=$(hpc keygen b.key)
+EA=$(hpc enroll --owner test.owner --network test $A); EB=$(hpc enroll --owner test.owner --network test $B)
+S=$(printf 'ab%.0s' $(seq 32))
+hpc punch --url ws://127.0.0.1:8787/v1/test --coordinator $K --key a.key --enrollment $EA --register $S --stun 127.0.0.1:3479 &
+hpc punch --url ws://127.0.0.1:8787/v1/test --coordinator $K --key b.key --enrollment $EB --rendezvous $S --stun 127.0.0.1:3479
 ```
 
-`hpc serve --listen 0.0.0.0:8080 --stun-listen 0.0.0.0:3478 --stun <public-host>:3478` runs the
-same coordinator and a STUN server on a machine of one's own instead.
+`hpc serve --listen 0.0.0.0:8080 --secret master.key --network <tag>=<owner> --stun-listen
+0.0.0.0:3478 --stun <public-host>:3478` runs the same coordinator and a STUN server on a machine
+of one's own instead (`--open <tag>` for a network that admits any client).
 
 ## Deploying
 

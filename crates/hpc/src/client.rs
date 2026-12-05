@@ -8,7 +8,8 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use hpc_protocol::{ClientMsg, KEEPALIVE, Role, ServerMsg, SessionId, Slot};
+use hpc_protocol::noise::{self, Initiator, Transport};
+use hpc_protocol::{ClientMsg, KEEPALIVE, PATH, Role, ServerMsg, SessionId, Slot};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
@@ -35,6 +36,13 @@ pub struct Options {
     pub greeting: String,
     /// When to give up.
     pub timeout: Duration,
+    /// Our static secret (X25519).
+    pub key: [u8; 32],
+    /// The network owner's signature of our key ([`noise::enrollment`]); empty on an open
+    /// network.
+    pub enrollment: Vec<u8>,
+    /// The coordinator's public key on the network, which we trust.
+    pub coordinator: [u8; 32],
 }
 
 /// A punched link.
@@ -153,11 +161,56 @@ pub async fn run(o: &Options) -> Result<Linked, String> {
     if let Ok(agent) = o.agent.parse() {
         request.headers_mut().insert("user-agent", agent);
     }
+    let network = o
+        .url
+        .split_once(PATH)
+        .map(|(_, n)| n.trim_end_matches('/'))
+        .ok_or_else(|| format!("{}: not a network's URL", o.url))?;
     let (ws, _) = tokio_tungstenite::connect_async(request)
         .await
         .map_err(|e| format!("{}: {e}", o.url))?;
     let (mut sink, mut stream) = ws.split();
-    let send = |m: ClientMsg| Message::text(m.encode());
+    // the handshake: our key and enrollment, the coordinator's welcome
+    let mut ephemeral = [0; 32];
+    getrandom::fill(&mut ephemeral).map_err(|e| e.to_string())?;
+    let (initiator, first) = Initiator::start(
+        o.key,
+        ephemeral,
+        &o.coordinator,
+        &noise::prologue(network),
+        &o.enrollment,
+    )
+    .ok_or("no handshake")?;
+    sink.send(Message::binary(first))
+        .await
+        .map_err(|e| e.to_string())?;
+    let answer = loop {
+        let next = tokio::time::timeout_at(deadline.into(), stream.next()).await;
+        match next {
+            Err(_) => return Err("timed out".into()),
+            Ok(Some(Ok(Message::Binary(b)))) => break b,
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                return Err(format!(
+                    "refused: {}",
+                    frame.map_or(String::new(), |f| f.reason.to_string())
+                ));
+            }
+            Ok(None) | Ok(Some(Err(_))) => return Err("the coordinator closed".into()),
+            Ok(Some(Ok(_))) => continue,
+        }
+    };
+    let (mut transport, welcome): (Transport, Vec<u8>) = initiator
+        .finish(&answer)
+        .ok_or("not the coordinator we trust")?;
+    let mut send = |m: ClientMsg| -> Result<Message, String> {
+        let sealed = transport
+            .send
+            .encrypt(m.encode().as_bytes())
+            .ok_or("no more nonces")?;
+        Ok(Message::binary(sealed))
+    };
+    let mut recv = transport.recv;
+    let mut pending = Some(welcome);
     let mut stun: Vec<String> = Vec::new();
     // the STUN connection of the session being prepared, kept open for its mapping
     let mut prepared: Option<(SessionId, TcpStream, SocketAddr)> = None;
@@ -174,7 +227,7 @@ pub async fn run(o: &Options) -> Result<Linked, String> {
             && prepared.is_none()
             && asked.is_none_or(|at| now - at >= ASK_EVERY)
         {
-            sink.send(send(ClientMsg::Rendezvous { id: next_id, slot }))
+            sink.send(send(ClientMsg::Rendezvous { id: next_id, slot })?)
                 .await
                 .map_err(|e| e.to_string())?;
             next_id += 1;
@@ -186,14 +239,31 @@ pub async fn run(o: &Options) -> Result<Linked, String> {
                 .map_err(|e| e.to_string())?;
             kept = now;
         }
-        let next = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
-        let text = match next {
-            Err(_) => continue,
-            Ok(None) | Ok(Some(Err(_))) => return Err("the coordinator closed".into()),
-            Ok(Some(Ok(Message::Text(t)))) => t,
-            Ok(Some(Ok(_))) => continue,
+        let plain = match pending.take() {
+            Some(welcome) => welcome,
+            None => {
+                let next = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+                match next {
+                    Err(_) => continue,
+                    Ok(None) | Ok(Some(Err(_))) => return Err("the coordinator closed".into()),
+                    Ok(Some(Ok(Message::Binary(b)))) => {
+                        recv.decrypt(&b).ok_or("a message that does not open")?
+                    }
+                    Ok(Some(Ok(Message::Close(frame)))) => {
+                        return Err(format!(
+                            "closed: {}",
+                            frame.map_or(String::new(), |f| f.reason.to_string())
+                        ));
+                    }
+                    // the keepalive's answer
+                    Ok(Some(Ok(_))) => continue,
+                }
+            }
         };
-        let Ok(msg) = ServerMsg::decode(&text) else {
+        let Ok(msg) = core::str::from_utf8(&plain)
+            .map_err(|_| ())
+            .and_then(|t| ServerMsg::decode(t).map_err(|_| ()))
+        else {
             continue;
         };
         match msg {
@@ -205,7 +275,7 @@ pub async fn run(o: &Options) -> Result<Linked, String> {
                 eprintln!("welcome to {network}, seen from {ip:?}");
                 stun = o.stun.clone().unwrap_or(servers);
                 if let Want::Register(slot) = o.want {
-                    sink.send(send(ClientMsg::Register { slots: vec![slot] }))
+                    sink.send(send(ClientMsg::Register { slots: vec![slot] })?)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
@@ -228,7 +298,7 @@ pub async fn run(o: &Options) -> Result<Linked, String> {
                     public,
                     local: Some(local),
                     took,
-                }))
+                })?)
                 .await
                 .map_err(|e| e.to_string())?;
                 prepared = Some((session, conn, local));
@@ -261,7 +331,7 @@ pub async fn run(o: &Options) -> Result<Linked, String> {
                 sink.send(send(ClientMsg::Result {
                     session,
                     linked: linked.is_some(),
-                }))
+                })?)
                 .await
                 .map_err(|e| e.to_string())?;
                 match linked {

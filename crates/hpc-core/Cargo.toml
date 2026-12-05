@@ -1,6 +1,6 @@
 [package]
 name = "hpc-core"
-description = "The hole-punching coordinator's logic, apart from any runtime: the connections of a network, their slots and limits, the sessions it prepares and the punches it times"
+description = "The hole-punching coordinator's logic, apart from any runtime: the Noise handshake and the admission of a network's clients, their slots and limits, the sessions it prepares and the punches it times"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,10 @@ repository.workspace = true
 [dependencies]
 hpc-protocol.workspace = true
 serde = { version = "1", features = ["derive"] }
+# a connection's state as compact bytes, which a hibernating runtime keeps with its socket
+postcard = { version = "1", features = ["use-std"] }
+# the owners' signatures of their clients' enrollments
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 
 [dev-dependencies]
-serde_json = "1"
+ed25519-dalek = { version = "3", features = ["rand_core"] }

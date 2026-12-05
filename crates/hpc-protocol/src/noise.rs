@@ -40,6 +40,12 @@ pub fn enrollment(network: &str, client: &[u8; 32]) -> Vec<u8> {
     m
 }
 
+/// The coordinator's static secret on `network`, from its master secret: each network has its
+/// own key, and one secret serves them all.
+pub fn network_secret(master: &[u8; 32], network: &str) -> [u8; 32] {
+    hmac(master, &[b"hpc/network/1\0", network.as_bytes()])
+}
+
 /// The public key of a static (or ephemeral) secret.
 pub fn public_key(secret: &[u8; 32]) -> [u8; 32] {
     PublicKey::from(&StaticSecret::from(*secret)).to_bytes()
@@ -108,7 +114,13 @@ impl Cipher {
         }
         let aead = ChaCha20Poly1305::new_from_slice(&self.key).ok()?;
         let out = aead
-            .encrypt(&self.nonce_bytes(), Payload { msg: plaintext, aad: ad })
+            .encrypt(
+                &self.nonce_bytes(),
+                Payload {
+                    msg: plaintext,
+                    aad: ad,
+                },
+            )
             .ok()?;
         self.nonce += 1;
         Some(out)
@@ -120,7 +132,13 @@ impl Cipher {
         }
         let aead = ChaCha20Poly1305::new_from_slice(&self.key).ok()?;
         let out = aead
-            .decrypt(&self.nonce_bytes(), Payload { msg: ciphertext, aad: ad })
+            .decrypt(
+                &self.nonce_bytes(),
+                Payload {
+                    msg: ciphertext,
+                    aad: ad,
+                },
+            )
             .ok()?;
         self.nonce += 1;
         Some(out)
@@ -331,7 +349,8 @@ mod tests {
     fn ours_talk_to_each_other() {
         let (server, client) = (secret(1), secret(2));
         let p = prologue("ecsn");
-        let (initiator, m1) = Initiator::start(client, secret(3), &public_key(&server), &p, b"cert").unwrap();
+        let (initiator, m1) =
+            Initiator::start(client, secret(3), &public_key(&server), &p, b"cert").unwrap();
         let responder = Responder::read(&server, secret(4), &p, &m1).unwrap();
         assert_eq!(responder.rs, public_key(&client));
         assert_eq!(responder.payload, b"cert");
@@ -344,7 +363,11 @@ mod tests {
         let sealed = st.send.encrypt(b"registered").unwrap();
         assert_eq!(ct.recv.decrypt(&sealed).unwrap(), b"registered");
         // a replay, or another network's handshake, does not open
-        assert!(st.recv.decrypt(&ct.send.encrypt(b"x").unwrap()[..]).is_some());
+        assert!(
+            st.recv
+                .decrypt(&ct.send.encrypt(b"x").unwrap()[..])
+                .is_some()
+        );
         let mut wrong = m1.clone();
         wrong[40] ^= 1;
         assert!(Responder::read(&server, secret(4), &p, &wrong).is_none());
@@ -368,7 +391,10 @@ mod tests {
         let mut m1 = vec![0; 256];
         let n = snow_client.write_message(b"enrolled", &mut m1).unwrap();
         let responder = Responder::read(&server, secret(7), &p, &m1[..n]).unwrap();
-        assert_eq!((responder.rs, responder.payload.as_slice()), (public_key(&client), &b"enrolled"[..]));
+        assert_eq!(
+            (responder.rs, responder.payload.as_slice()),
+            (public_key(&client), &b"enrolled"[..])
+        );
         let (mut ours, m2) = responder.accept(b"hello").unwrap();
         let mut out = vec![0; 256];
         let n = snow_client.read_message(&m2, &mut out).unwrap();
@@ -388,10 +414,14 @@ mod tests {
             .unwrap()
             .build_responder()
             .unwrap();
-        let (initiator, m1) = Initiator::start(client, secret(8), &public_key(&server), &p, b"cert").unwrap();
+        let (initiator, m1) =
+            Initiator::start(client, secret(8), &public_key(&server), &p, b"cert").unwrap();
         let n = snow_server.read_message(&m1, &mut out).unwrap();
         assert_eq!(&out[..n], b"cert");
-        assert_eq!(snow_server.get_remote_static().unwrap(), &public_key(&client));
+        assert_eq!(
+            snow_server.get_remote_static().unwrap(),
+            &public_key(&client)
+        );
         let mut m2 = vec![0; 256];
         let n = snow_server.write_message(b"welcome", &mut m2).unwrap();
         let (mut ours, payload) = initiator.finish(&m2[..n]).unwrap();

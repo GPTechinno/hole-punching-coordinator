@@ -1,5 +1,5 @@
 //! The coordinator over TCP natively, as the Worker runs it: a WebSocket on `/v1/<network>` for
-//! each network's clients, one [`Coordinator`] per network, its timeouts ticked.
+//! each configured network's clients, one [`Coordinator`] per network, its timeouts ticked.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -7,15 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use hpc_core::{Config, Coordinator, Out};
-use hpc_protocol::{KEEPALIVE, KEEPALIVE_ANSWER, PATH, valid_network};
+use hpc_core::{Config, Coordinator, Out, Policy};
+use hpc_protocol::{PATH, noise};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 
 /// A network: its coordinator and the senders of its connections.
 struct Network {
@@ -26,6 +26,10 @@ struct Network {
 #[derive(Clone)]
 pub struct Server {
     config: Config,
+    /// The networks served, and who may use each.
+    policies: Arc<HashMap<String, Policy>>,
+    /// The master secret, from which each network's static key comes.
+    master: [u8; 32],
     networks: Arc<Mutex<HashMap<String, Arc<Mutex<Network>>>>>,
     started: Instant,
 }
@@ -34,26 +38,41 @@ fn log(line: &str) {
     println!("{line}");
 }
 
+fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0; N];
+    getrandom::fill(&mut b).expect("random bytes");
+    b
+}
+
 impl Server {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, policies: HashMap<String, Policy>, master: [u8; 32]) -> Self {
         Self {
             config,
+            policies: Arc::new(policies),
+            master,
             networks: Arc::default(),
             started: Instant::now(),
         }
+    }
+
+    /// The coordinator's public key on `network`, which its clients pin.
+    pub fn public_key(&self, network: &str) -> [u8; 32] {
+        noise::public_key(&noise::network_secret(&self.master, network))
     }
 
     fn now(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
 
-    fn network(&self, tag: &str) -> Arc<Mutex<Network>> {
+    fn network(&self, tag: &str) -> Option<Arc<Mutex<Network>>> {
+        let policy = self.policies.get(tag)?.clone();
         let mut networks = self.networks.lock().unwrap();
         if let Some(n) = networks.get(tag) {
-            return n.clone();
+            return Some(n.clone());
         }
+        let secret = noise::network_secret(&self.master, tag);
         let n = Arc::new(Mutex::new(Network {
-            core: Coordinator::new(tag, self.config.clone()),
+            core: Coordinator::new(tag, self.config.clone(), policy, secret),
             senders: HashMap::new(),
         }));
         networks.insert(tag.into(), n.clone());
@@ -71,7 +90,7 @@ impl Server {
                 }
             }
         });
-        n
+        Some(n)
     }
 
     /// Serves the clients connecting to `listener`.
@@ -89,10 +108,17 @@ impl Server {
         let mut asked: Option<(String, String)> = None;
         let callback = |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
             let tag = req.uri().path().strip_prefix(PATH).unwrap_or("");
-            if !valid_network(tag) {
-                let mut e = ErrorResponse::new(Some("no such network".into()));
-                *e.status_mut() = StatusCode::NOT_FOUND;
-                return Err(e);
+            let refuse = |status, why: &str| {
+                let mut e = ErrorResponse::new(Some(why.into()));
+                *e.status_mut() = status;
+                Err(e)
+            };
+            if !self.policies.contains_key(tag) {
+                return refuse(StatusCode::NOT_FOUND, "no such network");
+            }
+            // a browser's page has no business here
+            if req.headers().contains_key("origin") {
+                return refuse(StatusCode::FORBIDDEN, "no browsers");
             }
             let agent = req
                 .headers()
@@ -103,10 +129,20 @@ impl Server {
             asked = Some((tag.into(), agent));
             Ok(res)
         };
-        let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+        // a message larger than the coordinator takes closes the connection anyway
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(64 << 10))
+            .max_frame_size(Some(64 << 10));
+        let Ok(ws) =
+            tokio_tungstenite::accept_hdr_async_with_config(stream, callback, Some(ws_config))
+                .await
+        else {
             return;
         };
         let Some((tag, agent)) = asked else { return };
+        let Some(network) = self.network(&tag) else {
+            return;
+        };
         let (mut sink, mut stream) = ws.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         tokio::spawn(async move {
@@ -118,33 +154,25 @@ impl Server {
             }
             let _ = sink.close().await;
         });
-        let network = self.network(&tag);
-        let mut idb = [0; 8];
-        getrandom::fill(&mut idb).expect("random bytes");
-        let id = u64::from_le_bytes(idb);
+        let id = u64::from_le_bytes(random());
         let ip: IpAddr = from.ip().to_canonical();
         {
             let mut n = network.lock().unwrap();
             n.senders.insert(id, tx.clone());
             let outs = n.core.open(id, Some(ip), &agent, self.now());
             apply(&tag, &mut n, outs);
+            if !n.senders.contains_key(&id) {
+                return;
+            }
         }
         while let Some(Ok(m)) = stream.next().await {
-            let text = match m {
-                Message::Text(t) => t,
+            let mut n = network.lock().unwrap();
+            let outs = match m {
+                Message::Text(t) => n.core.text(id, t.as_str(), self.now()),
+                Message::Binary(b) => n.core.binary(id, &b, self.now(), random()),
                 Message::Close(_) => break,
                 _ => continue,
             };
-            if text.as_str() == KEEPALIVE {
-                let _ = tx.send(Message::text(KEEPALIVE_ANSWER));
-                continue;
-            }
-            let mut random = [0; 8];
-            getrandom::fill(&mut random).expect("random bytes");
-            let mut n = network.lock().unwrap();
-            let outs = n
-                .core
-                .message(id, &text, self.now(), u64::from_le_bytes(random));
             apply(&tag, &mut n, outs);
             if !n.senders.contains_key(&id) {
                 break;
@@ -160,7 +188,12 @@ impl Server {
 fn apply(tag: &str, n: &mut Network, outs: Vec<Out>) {
     for out in outs {
         match out {
-            Out::Send { to, text } => {
+            Out::Send { to, data } => {
+                if let Some(tx) = n.senders.get(&to) {
+                    let _ = tx.send(Message::binary(data));
+                }
+            }
+            Out::SendText { to, text } => {
                 if let Some(tx) = n.senders.get(&to) {
                     let _ = tx.send(Message::text(text));
                 }

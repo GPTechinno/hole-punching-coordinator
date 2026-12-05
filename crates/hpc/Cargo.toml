@@ -16,5 +16,7 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 socket2 = "0.6"
 getrandom = "0.4"
+# the owners' keys and their signatures (`hpc ownergen`, `hpc enroll`)
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 # the TLS of wss:// URLs, its cryptography from aws-lc-rs
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

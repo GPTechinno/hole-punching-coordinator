@@ -16,9 +16,26 @@ bindings = [{ name = "NETWORK", class_name = "Network" }]
 tag = "v1"
 new_sqlite_classes = ["Network"]
 
+# each address's WebSocket upgrades, before they reach a network
+[[ratelimits]]
+name = "UPGRADES"
+namespace_id = "1001"
+simple = { limit = 20, period = 60 }
+
 [vars]
 # the STUN servers (TCP) announced to the clients, comma-separated
 STUN = "turn.cloudflare.com:3478,turn.cloudflare.com:80"
+
+# The networks served: each admits the client keys its owner signed (`hpc enroll`), less those
+# it revoked; a network without an owner would admit any client. A network not listed here is
+# not served. The coordinator's key on a network: /v1/<network>/key.
+[vars.NETWORKS.ecsn]
+owner = "cbfd27cca2910b8dacd2e95eeb754f2d169883f6cd9fb78055b090d69567c6ed"
+revoked = []
+
+[vars.NETWORKS.test]
+owner = "b23d67027cd6ff1ccfae72b7af114b3128b5298304b75492ae82087f3f5c7722"
+revoked = []
 
 # the coordinator's log (sessions, clients' own lines) in Workers Logs and `wrangler tail`
 [observability]
