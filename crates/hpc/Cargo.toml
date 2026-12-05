@@ -1,0 +1,18 @@
+[package]
+name = "hpc"
+description = "The hole-punching coordinator natively: its server (as the Worker, for tests and servers), a STUN server over TCP, and a client that punches through to a peer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+hpc-protocol.workspace = true
+hpc-core.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+socket2 = "0.6"
+getrandom = "0.4"

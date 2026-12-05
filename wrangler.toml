@@ -1,0 +1,25 @@
+# The Cloudflare Worker: `wrangler deploy` builds it (worker-build) and deploys it; `wrangler dev`
+# runs it here.
+name = "hole-punching-coordinator"
+main = "crates/hpc-worker/build/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[build]
+command = "cd crates/hpc-worker && worker-build --release"
+
+# one Durable Object per network, named by its tag
+[durable_objects]
+bindings = [{ name = "NETWORK", class_name = "Network" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Network"]
+
+[vars]
+# the STUN servers (TCP) announced to the clients, comma-separated
+STUN = "turn.cloudflare.com:3478,turn.cloudflare.com:80"
+
+# the coordinator's log (sessions, clients' own lines) in Workers Logs and `wrangler tail`
+[observability]
+enabled = true

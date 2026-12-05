@@ -1,0 +1,44 @@
+# Checks every push and pull request: the native crates built and tested by the flake, the
+# Worker built by worker-build. A push to main then deploys the Worker to Cloudflare, with the
+# repository's secrets CLOUDFLARE_API_TOKEN (a token allowed to edit Workers scripts) and
+# CLOUDFLARE_ACCOUNT_ID.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: The native crates
+        run: nix flake check -L
+      - name: The Worker
+        run: nix develop -c bash -c 'cd crates/hpc-worker && worker-build --release'
+
+  deploy:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # one deployment at a time, the last push winning
+    concurrency:
+      group: deploy
+      cancel-in-progress: true
+    environment: cloudflare
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Deploy to Cloudflare Workers
+        run: nix develop -c wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CI: "true"

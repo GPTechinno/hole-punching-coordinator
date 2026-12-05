@@ -1,0 +1,5 @@
+/target
+/crates/hpc-worker/build
+/.wrangler
+/node_modules
+/result

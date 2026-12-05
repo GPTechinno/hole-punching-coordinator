@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/hpc-protocol", "crates/hpc-core", "crates/hpc", "crates/hpc-worker"]
+# the native crates; hpc-worker builds for wasm32-unknown-unknown through worker-build
+default-members = ["crates/hpc-protocol", "crates/hpc-core", "crates/hpc"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
+repository = "https://github.com/GPTechinno/hole-punching-coordinator"
+
+[workspace.dependencies]
+hpc-protocol = { path = "crates/hpc-protocol" }
+hpc-core = { path = "crates/hpc-core" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
