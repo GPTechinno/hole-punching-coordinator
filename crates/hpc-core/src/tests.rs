@@ -563,3 +563,76 @@ fn the_bucket_takes_a_burst_then_one_an_interval() {
     assert!(b.take(120, 3, 20));
     assert!(!b.take(121, 3, 20));
 }
+
+#[test]
+fn a_newer_connection_of_a_key_replaces_the_older() {
+    let mut c = coordinator();
+    let secret = [5; 32];
+    let (mut old, _) =
+        Client::try_connect(&mut c, A, "198.51.100.1", secret, &cert(&secret), 0).unwrap();
+    // the same key again, from elsewhere: its handshake's outputs close the older one
+    c.open(B, Some("198.51.100.9".parse().unwrap()), "t", 10);
+    let (init, m1) = Initiator::start(
+        secret,
+        [77; 32],
+        &c.public_key(),
+        &noise::prologue(NET),
+        &cert(&secret),
+    )
+    .unwrap();
+    let outs = c.binary(B, &m1, 10, [B as u8; 32]);
+    let answer = outs.iter().find_map(|o| match o {
+        Out::Send { to, data } if *to == B => Some(data.clone()),
+        _ => None,
+    });
+    assert!(init.finish(&answer.unwrap()).is_some());
+    assert_eq!(
+        closed(&outs, A).as_deref(),
+        Some("replaced by a newer connection of its key")
+    );
+    assert_eq!(
+        old.heard(&outs),
+        [ServerMsg::Error {
+            reason: "replaced by a newer connection of its key".into()
+        }]
+    );
+    assert!(c.conn(A).is_none());
+    assert_eq!(c.conn(B).unwrap().key, Some(noise::public_key(&secret)));
+}
+
+#[test]
+fn a_key_revoked_meanwhile_is_closed_after_a_restore() {
+    let (c, _a, mut b, sid) = prepared();
+    let kept: Vec<Conn> = [A, B]
+        .iter()
+        .map(|id| c.conn(*id).unwrap().clone())
+        .collect();
+    // the configuration changed while the runtime slept: A's key revoked
+    let mut p = policy();
+    p.revoked.push(noise::public_key(&[A as u8; 32]));
+    let mut c = Coordinator::restore(NET, Config::default(), p, SECRET, kept);
+    assert!(c.conn(A).is_none());
+    // the next event carries A's close, and B's session ends
+    let outs = c.tick(30);
+    assert_eq!(closed(&outs, A).as_deref(), Some("a revoked key"));
+    assert_eq!(
+        b.heard(&outs),
+        [ServerMsg::Fail {
+            id: Some(5),
+            session: Some(sid),
+            reason: FailReason::PeerGone
+        }]
+    );
+    // a new owner: B's enrollment no longer holds
+    let kept = vec![c.conn(B).unwrap().clone()];
+    let other = Policy {
+        owner: Some(SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes()),
+        revoked: Vec::new(),
+    };
+    let mut c = Coordinator::restore(NET, Config::default(), other, SECRET, kept);
+    assert_eq!(
+        closed(&c.tick(40), B).as_deref(),
+        Some("a key not enrolled")
+    );
+    assert_eq!(c.stats().connections, 0);
+}

@@ -41,6 +41,11 @@ anything else, with Noise (`Noise_IK_25519_ChaChaPoly_BLAKE2s`):
   (`hpc enroll`), offline: the signature is the client's credential, sent in the handshake's
   first message, and the coordinator closes a connection whose key the owner did not sign, or
   revoked (`revoked`), before it answers anything. Its private half never leaves the owner.
+- **One connection a key, and revocation that takes.** A client key has one connection at a
+  time: a newer one (a board that restarted) closes the older. Each connection keeps its
+  enrollment, and a network's object checks every connection again when it wakes with a new
+  configuration (a deploy restarts it, and it wakes at least hourly while it has connections):
+  a key revoked, or no longer signed by the network's owner, is closed then.
 - **Every message sealed.** After the handshake, each message either way is a binary
   WebSocket message sealed with the connection's keys (ChaCha20-Poly1305); one that does not
   open, replayed or altered, closes the connection.

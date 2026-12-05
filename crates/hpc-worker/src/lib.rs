@@ -38,6 +38,8 @@ const BINDING: &str = "NETWORK";
 const UPGRADES: &str = "UPGRADES";
 /// Where an object keeps the static secret it drew.
 const STORED_SECRET: &str = "noise-secret";
+/// Milliseconds between two wakes of a network with connections and nothing to time.
+const RECHECK_EVERY: u64 = 3_600_000;
 
 const ABOUT: &str = "A hole-punching coordinator: the clients of a network connect a WebSocket \
 to /v1/<network>, and authenticate with Noise IK to its key, /v1/<network>/key. \
@@ -268,7 +270,14 @@ impl Network {
                 Out::Log(line) => console_log!("[{network}] {line}"),
             }
         }
-        if let Some(at) = self.with_core(network, secret, |c| c.deadline()) {
+        // the next timeout, or within the hour while there are connections: an alarm wakes the
+        // object after a deploy too, whose coordinator then checks its connections against the
+        // configuration deployed
+        let next = self.with_core(network, secret, |c| {
+            c.deadline()
+                .or_else(|| (c.stats().connections > 0).then(|| now() + RECHECK_EVERY))
+        });
+        if let Some(at) = next {
             let _ = self
                 .state
                 .storage()

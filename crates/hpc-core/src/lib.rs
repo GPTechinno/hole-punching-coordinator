@@ -205,6 +205,8 @@ pub struct Conn {
     pub opened: u64,
     /// Its static key, once its handshake is done.
     pub key: Option<[u8; 32]>,
+    /// Its enrollment, checked again when the policy may have changed.
+    pub enrollment: Vec<u8>,
     pub ciphers: Option<Ciphers>,
     pub slots: Vec<[u8; 32]>,
     /// When it last registered (orders two connections registering one slot: the newer wins).
@@ -258,6 +260,8 @@ pub struct Coordinator {
     /// Our static secret.
     secret: [u8; 32],
     conns: BTreeMap<u64, Conn>,
+    /// What the next event's outputs start with: the closes of [`Coordinator::restore`].
+    pending: Vec<Out>,
 }
 
 /// The outputs of one event.
@@ -306,10 +310,25 @@ impl Coordinator {
             policy,
             secret,
             conns: BTreeMap::new(),
+            pending: Vec::new(),
         }
     }
 
-    /// The coordinator again from its connections' states.
+    /// Why the policy refuses `key` with `enrollment`, if it does.
+    fn refusal(&self, key: &[u8; 32], enrollment: &[u8]) -> Option<&'static str> {
+        if self.policy.revoked.contains(key) {
+            return Some("a revoked key");
+        }
+        match &self.policy.owner {
+            Some(owner) if !enrolled(owner, &self.network, key, enrollment) => {
+                Some("a key not enrolled")
+            }
+            _ => None,
+        }
+    }
+
+    /// The coordinator again from its connections' states. The connections the policy no
+    /// longer admits (revoked, or their owner changed) are closed with the next event.
     pub fn restore(
         network: &str,
         config: Config,
@@ -321,6 +340,16 @@ impl Coordinator {
         for conn in conns {
             c.conns.insert(conn.id, conn);
         }
+        let refused: Vec<(u64, &str)> = c
+            .conns
+            .values()
+            .filter_map(|conn| Some((conn.id, c.refusal(&conn.key?, &conn.enrollment)?)))
+            .collect();
+        let mut out = Outs(Vec::new());
+        for (id, why) in refused {
+            c.refuse(&mut out, id, why, 0);
+        }
+        c.pending = out.0;
         c
     }
 
@@ -373,7 +402,7 @@ impl Coordinator {
     /// A connection opened, from `ip`, saying it is `agent`: refused when the network or its
     /// address has too many already.
     pub fn open(&mut self, id: u64, ip: Option<IpAddr>, agent: &str, now: u64) -> Vec<Out> {
-        let mut out = Outs(Vec::new());
+        let mut out = Outs(std::mem::take(&mut self.pending));
         let from_ip = self.conns.values().filter(|c| c.ip == ip).count();
         if self.conns.len() >= self.config.max_connections
             || (ip.is_some() && from_ip >= self.config.max_per_ip)
@@ -398,6 +427,7 @@ impl Coordinator {
                 agent,
                 opened: now,
                 key: None,
+                enrollment: Vec::new(),
                 ciphers: None,
                 slots: Vec::new(),
                 registered: now,
@@ -423,7 +453,7 @@ impl Coordinator {
 
     /// A text message on connection `id`: the keepalive only.
     pub fn text(&mut self, id: u64, text: &str, now: u64) -> Vec<Out> {
-        let mut out = Outs(Vec::new());
+        let mut out = Outs(std::mem::take(&mut self.pending));
         if !self.conns.contains_key(&id) {
             return out.0;
         }
@@ -441,7 +471,7 @@ impl Coordinator {
     /// A binary message on connection `id`: its handshake, or a sealed message. `random` is
     /// fresh randomness, for an ephemeral key or a session.
     pub fn binary(&mut self, id: u64, data: &[u8], now: u64, random: [u8; 32]) -> Vec<Out> {
-        let mut out = Outs(Vec::new());
+        let mut out = Outs(std::mem::take(&mut self.pending));
         let Some(conn) = self.conns.get_mut(&id) else {
             return out.0;
         };
@@ -474,16 +504,11 @@ impl Coordinator {
             return;
         };
         let key = responder.rs;
-        if self.policy.revoked.contains(&key) {
-            self.refuse(out, id, "a revoked key", now);
+        if let Some(why) = self.refusal(&key, &responder.payload) {
+            self.refuse(out, id, why, now);
             return;
         }
-        if let Some(owner) = &self.policy.owner
-            && !enrolled(owner, &self.network, &key, &responder.payload)
-        {
-            self.refuse(out, id, "a key not enrolled", now);
-            return;
-        }
+        let enrollment = responder.payload.clone();
         let conn = self.conns.get(&id).expect("an open connection");
         let welcome = ServerMsg::Welcome {
             network: self.network.clone(),
@@ -496,6 +521,7 @@ impl Coordinator {
         };
         let conn = self.conns.get_mut(&id).expect("an open connection");
         conn.key = Some(key);
+        conn.enrollment = enrollment;
         conn.ciphers = Some(Ciphers::of(&transport));
         out.0.push(Out::Send {
             to: id,
@@ -503,6 +529,16 @@ impl Coordinator {
         });
         out.save(id);
         out.log(format!("{}: connected", self.who(id)));
+        // one connection a key: the newer one (a client that restarted) replaces the others
+        let older: Vec<u64> = self
+            .conns
+            .values()
+            .filter(|c| c.id != id && c.key == Some(key))
+            .map(|c| c.id)
+            .collect();
+        for old in older {
+            self.refuse(out, old, "replaced by a newer connection of its key", now);
+        }
     }
 
     /// A JSON message on connection `id`, its handshake done.
@@ -788,7 +824,7 @@ impl Coordinator {
 
     /// Connection `id` closed (or broke).
     pub fn closed(&mut self, id: u64, _now: u64) -> Vec<Out> {
-        let mut out = Outs(Vec::new());
+        let mut out = Outs(std::mem::take(&mut self.pending));
         let who = self.who(id);
         let Some(conn) = self.conns.remove(&id) else {
             return out.0;
@@ -834,7 +870,7 @@ impl Coordinator {
     /// Time passed: the handshakes not done in time are closed, and the sessions whose
     /// endpoints did not all come in time fail.
     pub fn tick(&mut self, now: u64) -> Vec<Out> {
-        let mut out = Outs(Vec::new());
+        let mut out = Outs(std::mem::take(&mut self.pending));
         let slow: Vec<u64> = self
             .conns
             .values()
